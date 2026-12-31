@@ -1,6 +1,6 @@
 name: Outrider
 
-# Daily cron that uses remyxai/outrider to pick a paper from
+# Dispatch-only (two-tier: the drafter owns the daily cadence); uses remyxai/outrider to pick a paper from
 # engine.remyx.ai for this research interest and open a draft PR with an
 # agent-scaffolded integration.
 #
@@ -68,6 +68,10 @@ on:
         description: 'pr (default) opens a PR/Issue; branch produces a fork branch without opening one.'
         required: false
         default: ''
+      client-ref:
+        description: 'Optional caller correlation ID, echoed verbatim to the client_ref output and the execution receipt. The dispatch API returns no run ID, so a controller that dispatches then polls can select a stale run; passing a unique ref makes the request→run→branch binding explicit.'
+        required: false
+        default: ''
       start-from-ref:
         description: 'Warm-start the session on an existing draft branch.'
         required: false
@@ -106,7 +110,8 @@ concurrency:
 jobs:
   recommend:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # Derived from agent-timeout below (+ push headroom); see JOB_TIMEOUT_MIN.
+    timeout-minutes: 90
     permissions:
       contents: write
       pull-requests: write
@@ -163,17 +168,32 @@ jobs:
           # Empty = the endpoint the action resolves for the provider. Set it
           # for a self-hosted model, a proxy, or an on-prem gateway.
           model-base-url: ${{ inputs['base-url'] }}
-          # Per-phase wall-clock budget, matched to the routed backend —
-          # thinking-mode backends (glm-5.3, kimi-k3) need the headroom, and
-          # neither Codex nor R-CLI has a round cap, so this is their only
-          # spend bound. Baked rather than dispatched: the input budget is
-          # full (see MAIN_WORKFLOW_INPUTS).
-          agent-timeout: '900'
+          # Per-phase wall-clock budget. Neither Codex nor R-CLI has a
+          # round cap, so this is their only spend bound. Baked rather than
+          # dispatched: the input budget is full (see MAIN_WORKFLOW_INPUTS).
+          # Must stay under the job's timeout-minutes or GitHub cancels the
+          # run before the branch is pushed.
+          agent-timeout: '3600'
           mode: ${{ inputs.mode }}
           pin-arxiv: ${{ inputs.pin-arxiv }}
           publish: ${{ inputs.publish }}
+          client-ref: ${{ inputs.client-ref }}
           start-from-ref: ${{ inputs.start-from-ref }}
           lead-content: ${{ inputs.lead-content }}
           staged-synthesis: ${{ inputs.staged-synthesis }}
           test-integration-policy: ${{ inputs.test-integration-policy }}
           fidelity-policy: ${{ inputs.fidelity-policy }}
+
+      - name: Upload execution receipt
+        # Durable execution evidence, matching the canonical outrider.yml at
+        # the pinned action ref: status, branch, base/head commits,
+        # client_ref, cost, tests_executed, gate denials, scope-review
+        # flags. Always runs so failures carry their own receipts. The
+        # action writes it outside the repo clone, so it survives bundle
+        # scrubbing; if-no-files-found lets pre-receipt action refs run.
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: outrider-execution-receipt
+          path: ${{ runner.temp }}/outrider-receipt.json
+          if-no-files-found: ignore
